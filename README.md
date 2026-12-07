@@ -51,11 +51,11 @@ Each line is one JSON object:
 }
 ```
 
-> ⚠️ **Running the sample:** `run_lalm.py` resolves `audio_id` paths against
-> the current working directory. Since no audio is shipped here, supply your
-> own local copies at those paths (or rewrite `audio_id` to absolute paths)
-> before running a real model, e.g.
-> `cd data && python ../run_lalm.py --manifest testmini.jsonl ...`.
+> ⚠️ **Running the sample:** No audio is shipped in this repository. Before
+> evaluating a real model, run the preparation pipeline in
+> [`prepare/`](prepare/README.md) to download the upstream datasets, rebuild
+> verified clips locally, and generate an eval-ready manifest
+> (`prepare/out/testmini.eval.jsonl`) with absolute `audio_id` paths.
 
 ## Project Structure
 
@@ -68,6 +68,15 @@ Benchmark/
 ├── serve_instruct.sh           # Launch vLLM server (port 8901)
 ├── data/
 │   └── testmini.jsonl          # Sample manifest
+├── prepare/                    # Download upstream datasets & map QA -> audio
+│   ├── prepare_audio.py        # Main preparation CLI
+│   ├── prepare.sh              # Bash wrapper (env checks + logging)
+│   ├── eval_ready.py           # Convert *.mapped.jsonl -> *.eval.jsonl
+│   ├── requirements.txt        # Preparation-only Python dependencies
+│   ├── builders/               # Speech & music source registries and builders
+│   ├── mappings/               # Speech & music source mappings (JSONL)
+│   ├── README.md               # Detailed data preparation guide
+│   └── VLSP.md                 # Instructions for non-public VLSP audio
 ├── images/
 │   └── SAUVI.png               # Mascot
 ├── evaluation/
@@ -82,13 +91,19 @@ Benchmark/
 ## Prerequisites
 
 ```bash
+# Evaluation pipeline dependencies
 pip install -r requirements.txt
+
+# Data preparation dependencies (only needed to download/rebuild audio)
+pip install -r prepare/requirements.txt
 ```
 
 ## Pipeline Overview
 
 ```
-[0] Start LALM server
+[0a] prepare/prepare_audio.py   ──> prepare/out/<manifest>.eval.jsonl
+         │
+[0b] Start LALM server
          │
 [1] run_lalm.py                 ──> <model_name>.jsonl
          │
@@ -99,7 +114,19 @@ pip install -r requirements.txt
 
 ## Step-by-Step Usage
 
-### Stage 0: Start the LALM Server
+### Stage 0a: Prepare Audio & Eval-Ready Manifest
+
+Download only the required upstream shards/files, rebuild verified clips, and
+produce an eval-ready manifest with resolved local paths (see
+[prepare/README.md](prepare/README.md) for Hugging Face, Kaggle, VLSP, and
+VietLyrics setup):
+
+```bash
+bash prepare/prepare.sh -m data/testmini.jsonl
+# Outputs: prepare/out/testmini.eval.jsonl
+```
+
+### Stage 0b: Start the LALM Server
 
 For production (real model, 2x GPU):
 
@@ -121,18 +148,17 @@ Query the model for each item in a JSONL manifest. Builds an instruction string
 to the model via an OpenAI-compatible API, and writes enriched output.
 
 ```bash
-# With the real model (run from data/ so the relative manifest path resolves)
-cd data
-python ../run_lalm.py \
-  --manifest testmini.jsonl \
+# With the real model (using the eval-ready manifest from Stage 0a)
+python run_lalm.py \
+  --manifest prepare/out/testmini.eval.jsonl \
   --endpoint http://127.0.0.1:8901/v1/chat/completions \
   --model Qwen3-Omni-30B-A3B-Instruct \
   --threads 8 \
   --output Qwen3-Omni-30B-A3B-Instruct.jsonl
 
-# With the toy server (for debugging)
-python ../run_lalm.py \
-  --manifest testmini.jsonl \
+# With the toy server (for debugging without local audio)
+python run_lalm.py \
+  --manifest data/testmini.jsonl \
   --endpoint http://127.0.0.1:8902/v1/chat/completions \
   --model toy-model \
   --threads 8
@@ -332,6 +358,7 @@ JSONL, one object per line:
 
 `run_lalm.py` converts `audio_id` values to `file://` URLs. Absolute paths are
 used as-is; relative paths are resolved against the current working directory.
-No audio is released with this repository or the benchmark — obtain the clips
-from the original source datasets (via the released preparation code) and
-point `audio_id` at your local copies (or rewrite it to an absolute path).
+No audio is released with this repository or the benchmark — use
+[`prepare/prepare_audio.py`](prepare/README.md) to download the original source
+datasets, rebuild verified clips locally, and generate `*.eval.jsonl` with
+absolute `audio_id` paths.

@@ -1,0 +1,6 @@
+numpy
+soundfile
+pyarrow
+scipy
+huggingface_hub
+gdown
