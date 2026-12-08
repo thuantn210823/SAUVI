@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import shutil
 import sys
 import tarfile
 import time
@@ -236,14 +237,14 @@ def audio_columns(pf) -> list[str]:
             if str(sch.field(n).type).startswith("struct") and "bytes" in str(sch.field(n).type)]
 
 
-def read_parquet_rows(path: Path, rows: set[int]) -> dict[int, list[bytes]]:
-    """Read only the row groups holding the requested row indices and return audio bytes."""
+def read_parquet_rows(path: Path, rows: set[int]):
+    """Read only the row groups holding the requested row indices; yield (row, audio bytes list)
+    one row group at a time, so memory stays bounded by a single row group."""
     import pyarrow.parquet as pq
     pf = pq.ParquetFile(path)
     cols = audio_columns(pf)
-    out: dict[int, list[bytes]] = {}
     if not cols:
-        return out
+        return
     start = 0
     for rg in range(pf.num_row_groups):
         n = pf.metadata.row_group(rg).num_rows
@@ -252,26 +253,26 @@ def read_parquet_rows(path: Path, rows: set[int]) -> dict[int, list[bytes]]:
             t = pf.read_row_group(rg, columns=cols).to_pydict()
             for r in hit:
                 cells = [(t[c][r - start] or {}).get("bytes") for c in cols]
-                out[r] = [b for b in cells if b]
+                yield r, [b for b in cells if b]
+            del t
         start += n
-    return out
 
 
-def read_archive_members(path: Path, members: set[str]) -> dict[str, bytes]:
-    out = {}
+def read_archive_members(path: Path, members: set[str]):
+    """Yield (member, bytes) one member at a time."""
     if path.suffix == ".zip":
         with zipfile.ZipFile(path) as z:
-            names = set(z.namelist())
-            for m in members & names:
-                out[m] = z.read(m)
-        return out
+            for m in members & set(z.namelist()):
+                yield m, z.read(m)
+        return
+    left = set(members)
     with tarfile.open(path, "r:*") as t:       # streamed: stop once everything is found
         for m in t:
-            if m.isfile() and m.name in members:
-                out[m.name] = t.extractfile(m).read()
-                if len(out) == len(members):
+            if m.isfile() and m.name in left:
+                yield m.name, t.extractfile(m).read()
+                left.discard(m.name)
+                if not left:
                     break
-    return out
 
 
 # ------------------------------------------------------------------------------ main
@@ -369,10 +370,20 @@ def main() -> None:
             dl_status.update({(src, f): v for f, v in st.items()})
 
     # 2) read the needed bytes
-    single_bytes: dict[str, bytes] = {}
+    # Single audio are written as soon as they are built and composite segments are kept
+    # in a temporary folder on disk, so memory does not grow with the number of audio.
     lossy: set[str] = set()                   # audio built from a lossy (ogg/mp3) source item
-    seg_bytes: dict[tuple[str, int], bytes] = {}
+    seg_dir = a.out_dir / "_segments"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    seg_files: dict[tuple[str, int], Path] = {}
     found_src, need_src = Counter(), Counter()
+
+    def emit(n: str, data: bytes):
+        ok = h20_of(data) == n[6:26]
+        approx = not ok and n in lossy and not a.strict
+        (speech if ok or approx else nonexact).joinpath(n).write_bytes(data)
+        result[n] = "ok" if ok else ("ok_approx: decoded from lossy source, differs from the "
+                                     "reference hash only by decoder rounding" if approx else "hash_mismatch")
 
     def deliver(uses, blobs: list[bytes]):
         for n, idx in uses:
@@ -388,66 +399,58 @@ def main() -> None:
                     if h20_of(out) == n[6:26]:
                         b0 = out
                         break
-                single_bytes[n] = b0
+                emit(n, b0)
             else:
-                seg_bytes[(n, idx)] = blobs[0]
+                sp = seg_dir / f"{n[6:26]}_{idx}.bin"
+                sp.write_bytes(blobs[0])
+                seg_files[(n, idx)] = sp
 
-    for src, files in sorted(plan.items()):
-        for f, locs in files.items():
-            need_src[src] += len(locs)
-            if f == "<vlsp>":
-                want = {loc: uses for (_, loc), uses in locs.items()}
-                if a.vlsp_root.is_dir():
-                    for p in a.vlsp_root.rglob("*"):
-                        if want and p.is_file() and p.suffix.lower() in AUDIO_EXT:
-                            b = p.read_bytes()
-                            uses = want.pop(h20_of(b), None)
-                            if uses:
-                                deliver(uses, [b])
+    try:
+        for src, files in sorted(plan.items()):
+            for f, locs in files.items():
+                need_src[src] += len(locs)
+                if f == "<vlsp>":
+                    want = {loc: uses for (_, loc), uses in locs.items()}
+                    if a.vlsp_root.is_dir():
+                        for p in a.vlsp_root.rglob("*"):
+                            if want and p.is_file() and p.suffix.lower() in AUDIO_EXT:
+                                b = p.read_bytes()
+                                uses = want.pop(h20_of(b), None)
+                                if uses:
+                                    deliver(uses, [b])
+                                    found_src[src] += 1
+                    continue
+                path = a.data_root / src / (("drive/" + nfc(f[6:])) if f.startswith("drive/") else f)
+                if not path.exists():
+                    continue
+                try:
+                    kinds = {k for k, _ in locs}
+                    if kinds == {"row"}:
+                        for r, blobs in read_parquet_rows(path, {loc for _, loc in locs}):
+                            if blobs:
+                                deliver(locs[("row", r)], blobs)
                                 found_src[src] += 1
-                continue
-            path = a.data_root / src / (("drive/" + nfc(f[6:])) if f.startswith("drive/") else f)
-            if not path.exists():
-                continue
-            try:
-                kinds = {k for k, _ in locs}
-                if kinds == {"row"}:
-                    got = read_parquet_rows(path, {loc for _, loc in locs})
-                    for (_, r), uses in locs.items():
-                        if got.get(r):
-                            deliver(uses, got[r])
+                    elif kinds == {"member"}:
+                        for m, b in read_archive_members(path, {loc for _, loc in locs}):
+                            deliver(locs[("member", m)], [b])
                             found_src[src] += 1
-                elif kinds == {"member"}:
-                    got = read_archive_members(path, {loc for _, loc in locs})
-                    for (_, m), uses in locs.items():
-                        if m in got:
-                            deliver(uses, [got[m]])
+                    else:                         # plain file (e.g. VietMDD wav)
+                        for (_, _), uses in locs.items():
+                            deliver(uses, [path.read_bytes()])
                             found_src[src] += 1
-                else:                         # plain file (e.g. VietMDD wav)
-                    for (_, _), uses in locs.items():
-                        deliver(uses, [path.read_bytes()])
-                        found_src[src] += 1
-            except Exception as exc:  # noqa: BLE001  corrupt / partial download
-                log(f"  [{src}] cannot read {path}: {type(exc).__name__}: {exc}")
+                except Exception as exc:  # noqa: BLE001  corrupt / partial download
+                    log(f"  [{src}] cannot read {path}: {type(exc).__name__}: {exc}")
 
-    # 3) build + verify
-    def emit(n: str, data: bytes):
-        ok = h20_of(data) == n[6:26]
-        approx = not ok and n in lossy and not a.strict
-        (speech if ok or approx else nonexact).joinpath(n).write_bytes(data)
-        result[n] = "ok" if ok else ("ok_approx: decoded from lossy source, differs from the "
-                                     "reference hash only by decoder rounding" if approx else "hash_mismatch")
-
-    for n in todo:
-        e = mapping[n]
-        if e["kind"] == "single":
-            if n in single_bytes:
-                emit(n, single_bytes[n])
-        else:
-            segs = [seg_bytes.get((n, i)) for i in range(len(e["segments"]))]
-            if all(s is not None for s in segs):
-                emit(n, RECIPES[e["build"]["recipe"]](segs, e["sample_rate"], e["channels"],
-                                                      e["build"]["subtype"]))
+        # 3) build + verify the composite audio (single audio were written in step 2)
+        for n in todo:
+            e = mapping[n]
+            if e["kind"] == "composite":
+                paths = [seg_files.get((n, i)) for i in range(len(e["segments"]))]
+                if all(p is not None for p in paths):
+                    emit(n, RECIPES[e["build"]["recipe"]]([p.read_bytes() for p in paths], e["sample_rate"],
+                                                          e["channels"], e["build"]["subtype"]))
+    finally:
+        shutil.rmtree(seg_dir, ignore_errors=True)
 
     def why_missing(n: str) -> str:
         for g in entry_items(mapping[n]):
